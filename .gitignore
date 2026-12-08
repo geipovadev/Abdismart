@@ -41,6 +41,14 @@ node_modules/
 dist/
 build/
 
+# ─── Respaldos de Supabase ──────────────────────────────────
+# roles.sql, schema.sql y data.sql llevan datos de personas (leads, CRM).
+# El flujo de Actions los sube como artefacto. Nunca van al repositorio.
+/respaldo/
+/roles.sql
+/schema.sql
+/data.sql
+
 # ─── Artefactos de trabajo ──────────────────────────────────
 # tmp/ son renders intermedios (PNG por página, logs, .pyc) de armar PDF.
 # output/ es el kit del agente ya empaquetado: la fuente está en

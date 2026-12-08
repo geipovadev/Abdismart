@@ -225,6 +225,7 @@ Supabase. Las migraciones se aplican a mano desde el editor SQL del proyecto.
 | `CRM-docs/migraciones/whatsapp-agent-lead-uuid.sql` | Enlace entre conversación y lead |
 | `CRM-docs/migraciones/prospecting.sql` | Abdi Leads: negocios, fuentes e identidades |
 | `CRM-docs/migraciones/lead-notifications.sql` | Aviso por correo de cada lead nuevo |
+| `CRM-docs/migraciones/keep-alive.sql` | Función `keep_alive()` y tabla `keep_alive_ping`. Hay que pegarla en el editor; ningún flujo la aplica |
 
 El pipeline de producción usa los estados `brief` → `diseno` → `revision` → `publicado`
 → `activo`, más `pausa` para bajas temporales.
@@ -251,20 +252,37 @@ repositorio no ve nada de eso.
 
 ### Mantener la base despierta
 
-El plan gratuito de Supabase **pausa el proyecto tras ~7 días de inactividad**. Con la
-base pausada nadie entra al CRM y los formularios de la landing no guardan nada: cada
-lead que llega se pierde.
+El plan gratuito de Supabase **pausa el proyecto tras unos 7 días con poca actividad
+en la base**. Con el proyecto pausado nadie entra al CRM y los formularios de la
+landing no guardan nada: cada lead que llega se pierde. Pasó en octubre de 2026.
 
-[`.github/workflows/keep-alive.yml`](.github/workflows/keep-alive.yml) hace una
-consulta de solo lectura lunes y jueves para que el proyecto cuente como activo.
-Si falla, el job falla y GitHub avisa por correo — ese aviso es la señal de ir a mirar.
+[`.github/workflows/keep-alive.yml`](.github/workflows/keep-alive.yml) corre todos
+los días y llama a `public.keep_alive()` (`POST /rest/v1/rpc/keep_alive`). La
+función cuenta `waitlist` y reescribe una fila en `keep_alive_ping`. Si el SQL
+todavía no está aplicado y la API responde 404, el flujo consulta `page_views`
+para que la petición igual llegue a Postgres. Un fallo de DNS, HTTP 000, un 5xx
+o el 540 de un proyecto pausado hacen fallar el job. GitHub avisa por correo.
 
-Dos límites que conviene tener presentes:
+La tabla `keep_alive_ping` tiene RLS y ningún privilegio para `anon`. La función
+es `security definer` a propósito: `anon` no puede leer `waitlist`, y el resultado
+solo es `{"ok": true}`. El conteo de leads no sale de la función.
 
-- **No despierta una base ya pausada.** Hay que restaurarla a mano desde el panel de
-  Supabase; a partir de ahí el ping la mantiene viva.
+[`.github/workflows/supabase-backup.yml`](.github/workflows/supabase-backup.yml)
+vuelca roles, esquema y datos una vez por semana y los sube como artefacto (30
+días). Necesita el secreto `SUPABASE_DB_URL` (Session pooler, puerto 5432). Si
+falta, avisa y termina en verde. El volcado no entra al repositorio.
+
+Los pasos a mano —reanudar, volcar una vez, pegar el SQL, crear el secreto y
+comprobar que la landing escribe— están en
+[`docs/supabase-respaldo.md`](docs/supabase-respaldo.md).
+
+Tres límites:
+
+- **Hay que reanudar a mano un proyecto ya pausado.** El ping no lo despierta.
 - **GitHub desactiva las tareas programadas** si el repositorio pasa 60 días sin
   actividad. Avisa por correo antes de hacerlo.
+- **Solo un plan de pago deja fuera la pausa por inactividad.** Pro cuesta desde
+  USD 25 al mes. El ping diario no sustituye eso.
 
 ## Secretos
 

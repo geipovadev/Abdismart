@@ -1,22 +1,38 @@
-# Mantiene despierto el proyecto de Supabase.
+# Mantiene despierto el proyecto de Supabase (abdi-platform).
 #
-# El plan gratuito pausa por inactividad a los ~7 días. Con la base pausada
-# nadie entra al CRM y, peor, los formularios de la landing no guardan nada:
-# cada lead que llega se pierde.
+# El plan gratuito pausa el proyecto tras unos 7 días con poca actividad
+# en la base. Con el proyecto pausado, el CRM no abre y la landing no
+# guarda leads ni visitas: cada formulario que llega se pierde.
 #
-# Esto hace una petición de solo lectura dos veces por semana (lunes y jueves,
-# hueco máximo de 4 días) para que el proyecto cuente como activo.
+# El ping anterior leía la API dos veces por semana. Eso no alcanzó y el
+# proyecto se pausó alrededor del 8 al 12 de octubre de 2026. Este flujo
+# corre todos los días y llama a public.keep_alive(), que cuenta waitlist
+# y reescribe una fila. La función vive en
+# Resultado/CRM-docs/migraciones/keep-alive.sql y hay que pegarla a mano
+# en el SQL Editor: este flujo no la aplica.
 #
-# Si la petición falla, el job falla y GitHub avisa por correo al dueño del
-# repositorio. Ese correo es la señal de que hay que ir a mirar.
+# Si la función todavía no existe, PostgREST responde 404 y se consulta
+# page_views para que la petición igual llegue a Postgres.
+#
+# URL y anon key: variables o secretos del repositorio, con los valores
+# públicos de la landing como respaldo. Así el flujo corre sin configuración.
+#   Variable SUPABASE_URL
+#   Variable o secreto SUPABASE_ANON_KEY
+# El secreto SUPABASE_DB_URL no se usa aquí. Ver docs/supabase-respaldo.md.
+#
+# Este flujo no despierta un proyecto ya pausado. Hay que reanudarlo en
+# https://supabase.com/dashboard y volver a lanzarlo.
 
 name: Mantener Supabase despierta
 
 on:
   schedule:
-    # Lunes y jueves a las 09:00 UTC (03:00 en Costa Rica).
-    - cron: '0 9 * * 1,4'
-  workflow_dispatch:        # permite lanzarlo a mano desde la pestaña Actions
+    # Todos los días a las 13:00 UTC (07:00 en Costa Rica, que no cambia hora).
+    - cron: '0 13 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: none
 
 jobs:
   ping:
@@ -24,42 +40,123 @@ jobs:
     timeout-minutes: 5
 
     steps:
-      - name: Consultar la API de Supabase
+      - name: Consultar Postgres
         env:
-          # Clave `anon`, pública por diseño y ya presente en los HTML del
-          # repositorio. La protege RLS, que solo permite INSERT a anónimos.
-          SUPABASE_URL: https://zmlslhftqjljhvetmbya.supabase.co
-          SUPABASE_ANON: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InptbHNsaGZ0cWpsamh2ZXRtYnlhIiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzc1MDE3NjksImV4cCI6MjA5MzA3Nzc2OX0.ZCEMvADpg-SMaZqUQFxJBnacx5552rwTAFbfg0S485M
+          SUPABASE_URL: ${{ vars.SUPABASE_URL || 'https://zmlslhftqjljhvetmbya.supabase.co' }}
+          # La anon key es pública por diseño y ya está en los HTML. RLS
+          # sigue protegiendo las tablas. El secreto, si existe, gana;
+          # si no, la variable; si no, el valor de la landing.
+          SUPABASE_ANON: ${{ secrets.SUPABASE_ANON_KEY || vars.SUPABASE_ANON_KEY || 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InptbHNsaGZ0cWpsamh2ZXRtYnlhIiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzc1MDE3NjksImV4cCI6MjA5MzA3Nzc2OX0.ZCEMvADpg-SMaZqUQFxJBnacx5552rwTAFbfg0S485M' }}
         run: |
           set -euo pipefail
 
-          # Solo lectura: nada de INSERT. Escribir aquí ensuciaría page_views,
-          # que es de donde salen las métricas de conversión.
-          url="$SUPABASE_URL/rest/v1/waitlist?select=id&limit=1"
+          if [ -z "${SUPABASE_URL:-}" ] || [ -z "${SUPABASE_ANON:-}" ]; then
+            echo "✗ Falta SUPABASE_URL o la anon key."
+            echo "  Defina la variable SUPABASE_URL y la variable o el secreto SUPABASE_ANON_KEY,"
+            echo "  o deje los valores de respaldo de este flujo."
+            exit 1
+          fi
 
-          echo "Consultando $SUPABASE_URL …"
+          base="${SUPABASE_URL%/}"
+          echo "Consultando ${base} …"
 
-          codigo=$(curl -sS -o /tmp/respuesta.txt -w '%{http_code}' \
-            --max-time 30 --retry 3 --retry-delay 10 --retry-connrefused \
-            -H "apikey: $SUPABASE_ANON" \
-            -H "Authorization: Bearer $SUPABASE_ANON" \
-            "$url") || true
+          pedir() {
+            local metodo="$1"
+            local destino="$2"
+            local cuerpo="${3-}"
+            local -a args=(
+              -sS
+              -o /tmp/supabase-respuesta.txt
+              -w '%{http_code}'
+              --max-time 45
+              --connect-timeout 15
+              --retry 2
+              --retry-delay 5
+              --retry-connrefused
+              --retry-all-errors
+              -H "apikey: ${SUPABASE_ANON}"
+              -H "Authorization: Bearer ${SUPABASE_ANON}"
+              -H "Accept: application/json"
+              -X "${metodo}"
+            )
+            if [ -n "${cuerpo}" ]; then
+              args+=(-H "Content-Type: application/json" --data "${cuerpo}")
+            fi
+            : > /tmp/supabase-respuesta.txt
+            set +e
+            CODIGO=$(curl "${args[@]}" "${destino}")
+            CURL_RC=$?
+            set -e
+            echo "HTTP ${CODIGO:-000} (curl ${CURL_RC}) ${destino}"
+            echo "Respuesta: $(head -c 300 /tmp/supabase-respuesta.txt 2>/dev/null || true)"
+          }
 
-          echo "HTTP $codigo"
-          echo "Respuesta: $(head -c 300 /tmp/respuesta.txt)"
+          fallo_de_red() {
+            [ "${CURL_RC}" -ne 0 ] || [ -z "${CODIGO}" ] || [ "${CODIGO}" = "000" ]
+          }
 
-          # 200 y 206 son respuestas válidas. RLS devuelve lista vacía para
-          # anónimos, y eso está bien: la consulta llegó a la base.
-          case "$codigo" in
-            200|206)
-              echo "✓ La base respondió. Proyecto activo."
+          mensaje_pausa() {
+            echo "✗ La base no respondió de forma útil (curl ${CURL_RC}, HTTP ${CODIGO:-000})."
+            echo "  Puede ser un fallo de DNS, HTTP 000, un 5xx o el 540 de un proyecto pausado."
+            echo "  Reanude el proyecto a mano en https://supabase.com/dashboard"
+            echo "  (abdi-platform, Resume project) y vuelva a lanzar este flujo."
+            echo "  Este flujo no despierta un proyecto que ya está en pausa."
+            exit 1
+          }
+
+          es_5xx() {
+            case "${CODIGO}" in
+              5*|540) return 0 ;;
+              *) return 1 ;;
+            esac
+          }
+
+          pedir POST "${base}/rest/v1/rpc/keep_alive" '{}'
+
+          if fallo_de_red || es_5xx; then
+            mensaje_pausa
+          fi
+
+          case "${CODIGO}" in
+            200|204)
+              echo "✓ public.keep_alive() respondió. La consulta llegó a Postgres."
+              exit 0
               ;;
-            000)
-              echo "✗ No hubo respuesta: el proyecto puede estar pausado o caído."
+            404)
+              echo "La función public.keep_alive no está en la base (HTTP 404)."
+              echo "Falta aplicar Resultado/CRM-docs/migraciones/keep-alive.sql en el SQL Editor."
+              echo "Mientras tanto se consulta page_views para que la petición llegue a Postgres."
+              ;;
+            401|403)
+              echo "✗ La anon key fue rechazada (HTTP ${CODIGO})."
+              echo "  Revise el secreto o la variable SUPABASE_ANON_KEY."
+              echo "  Si no definió ninguno, el valor de respaldo de este flujo dejó de servir."
               exit 1
               ;;
             *)
-              echo "✗ Respuesta inesperada ($codigo). Revisar el proyecto en Supabase."
+              echo "✗ Respuesta inesperada al llamar keep_alive (HTTP ${CODIGO})."
+              echo "  Revise el proyecto en https://supabase.com/dashboard."
+              exit 1
+              ;;
+          esac
+
+          pedir GET "${base}/rest/v1/page_views?select=id&limit=1"
+
+          if fallo_de_red || es_5xx; then
+            mensaje_pausa
+          fi
+
+          case "${CODIGO}" in
+            200|206)
+              echo "::warning title=Falta keep-alive.sql::La función keep_alive no existe. El ping usó page_views. Aplique Resultado/CRM-docs/migraciones/keep-alive.sql en el SQL Editor."
+              echo "✓ La base respondió por page_views. Aplique keep-alive.sql para que el ping diario sea la consulta real."
+              ;;
+            401|403)
+              echo "✗ La anon key fue rechazada al leer page_views (HTTP ${CODIGO})."
+              exit 1
+              ;;
+            *)
+              echo "✗ page_views respondió HTTP ${CODIGO}. Revise el proyecto en https://supabase.com/dashboard."
               exit 1
               ;;
           esac

@@ -350,9 +350,12 @@ y viven en `Resultado/CRM-docs/migraciones/`. El pipeline de producción usa los
 `brief` → `diseno` → `revision` → `publicado` → `activo` (más `pausa`).
 `supabase/functions/notify-lead/` avisa por correo cada lead nuevo.
 
-El plan gratuito **pausa el proyecto tras ~7 días de inactividad** y con la base pausada se
-pierde cada lead que llega. `.github/workflows/keep-alive.yml` hace una consulta de solo
-lectura lunes y jueves. No despierta una base ya pausada: eso se restaura a mano.
+El plan gratuito **pausa el proyecto tras unos 7 días con poca actividad** y con la base
+pausada se pierde cada lead que llega. `.github/workflows/keep-alive.yml` llama todos los
+días a `public.keep_alive()` (la migración `Resultado/CRM-docs/migraciones/keep-alive.sql`
+se pega a mano). Si la función aún no existe, el flujo consulta `page_views`. No despierta
+una base ya pausada: eso se reanuda en el panel. El respaldo semanal y los pasos están en
+`docs/supabase-respaldo.md`.
 
 ---
 

@@ -1,0 +1,106 @@
+# Respaldo manual y semanal de abdi-platform.
+#
+# Vuelca roles, esquema y datos con la CLI de Supabase (pg_dump dentro de
+# Docker) y los sube como artefacto de Actions. Retención: 30 días.
+# No hace commit. No despliega. No aplica migraciones.
+#
+# Secreto obligatorio: SUPABASE_DB_URL
+#   Cadena del Session pooler, puerto 5432, copiada desde Connect en el panel.
+#   Los runners de GitHub solo tienen IPv4. El host directo db.<ref>.supabase.co
+#   es IPv6 y aquí no sirve. El pooler de transacción (6543) tampoco: pg_dump
+#   necesita sesión.
+#   Ejemplo de forma, sin clave:
+#   postgresql://postgres.zmlslhftqjljhvetmbya:[CLAVE]@aws-0-<region>.pooler.supabase.com:5432/postgres
+#
+# Si el secreto no está, el flujo avisa en español y termina en verde.
+# Nunca imprima la cadena ni suba el volcado al repositorio: lleva datos de
+# personas (nombres, teléfonos, correos de la landing y del CRM).
+
+name: Respaldo de Supabase
+
+on:
+  schedule:
+    # Domingos a las 15:00 UTC (09:00 en Costa Rica).
+    - cron: '0 15 * * 0'
+  workflow_dispatch:
+
+permissions:
+  contents: none
+  actions: write
+
+jobs:
+  respaldo:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Comprobar el secreto SUPABASE_DB_URL
+        id: secreto
+        env:
+          SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SUPABASE_DB_URL:-}" ]; then
+            echo "presente=false" >> "$GITHUB_OUTPUT"
+            echo "Se omite el respaldo: no está el secreto SUPABASE_DB_URL."
+            echo "Créelo en Settings → Secrets and variables → Actions."
+            echo "Use la cadena del Session pooler (puerto 5432), copiada desde Connect."
+            echo "No la pegue en el repositorio. Los pasos están en docs/supabase-respaldo.md."
+            echo "::notice title=Respaldo omitido::Falta el secreto SUPABASE_DB_URL. No se volcó la base. Créelo en Settings → Secrets and variables → Actions con la cadena del Session pooler, puerto 5432. Ver docs/supabase-respaldo.md."
+          else
+            echo "presente=true" >> "$GITHUB_OUTPUT"
+            echo "El secreto SUPABASE_DB_URL está presente. Se volcará la base sin mostrar la cadena."
+          fi
+
+      - name: Instalar la CLI de Supabase
+        if: steps.secreto.outputs.presente == 'true'
+        uses: supabase/setup-cli@v1
+        with:
+          version: latest
+
+      - name: Volcar roles, esquema y datos
+        if: steps.secreto.outputs.presente == 'true'
+        env:
+          SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+        run: |
+          set -euo pipefail
+
+          if ! docker info >/dev/null 2>&1; then
+            echo "✗ La CLI corre pg_dump dentro de Docker y Docker no respondió."
+            exit 1
+          fi
+
+          fallo() {
+            echo "✗ No se pudo completar el volcado."
+            echo "  Si el proyecto está pausado, reanúdelo en https://supabase.com/dashboard"
+            echo "  y lance de nuevo este flujo. Un volcado no despierta un proyecto en pausa."
+            echo "  La cadena tiene que ser la del Session pooler, puerto 5432."
+            exit 1
+          }
+
+          mkdir -p respaldo
+          # --remote es el flag actual. --db-url sigue en la CLI v3 y se quitó en la v4.
+          # Se excluyen dos tablas internas de Storage: si van en el volcado, la
+          # restauración falla con permission denied. La CLI ya omite los esquemas
+          # gestionados (auth, storage y los de extensiones).
+          supabase db dump --remote="$SUPABASE_DB_URL" -f respaldo/roles.sql --role-only || fallo
+          supabase db dump --remote="$SUPABASE_DB_URL" -f respaldo/schema.sql || fallo
+          supabase db dump --remote="$SUPABASE_DB_URL" -f respaldo/data.sql --data-only --use-copy -x "storage.buckets_vectors" -x "storage.vector_indexes" || fallo
+
+          for archivo in respaldo/roles.sql respaldo/schema.sql respaldo/data.sql; do
+            if [ ! -s "${archivo}" ]; then
+              echo "✗ ${archivo} quedó vacío."
+              fallo
+            fi
+          done
+
+          echo "✓ Volcado listo: roles, esquema y datos. Se publicará como artefacto, sin commit."
+
+      - name: Publicar el artefacto
+        if: steps.secreto.outputs.presente == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: supabase-respaldo-${{ github.run_id }}
+          path: respaldo/
+          retention-days: 30
+          if-no-files-found: error
